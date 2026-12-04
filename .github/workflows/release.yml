@@ -99,7 +99,7 @@ jobs:
 
       - name: Install Linux WebDriver dependencies
         if: matrix.platform == 'ubuntu-latest'
-        run: sudo apt-get install -y webkit2gtk-driver
+        run: sudo apt-get install -y webkitgtk-webdriver || sudo apt-get install -y webkit2gtk-driver
 
       - name: Run release smoke test (Linux)
         if: matrix.platform == 'ubuntu-latest'
