@@ -1235,7 +1235,7 @@ async fn chat_completions(
         let config = state.config.lock().await;
         (config.tool_enforcing_gateway, config.port)
     };
-    let is_tool_gateway_active = tool_gateway_config || check_tool_gateway_status(app.as_ref().clone()).await;
+    let is_tool_gateway_active = tool_gateway_config && check_tool_gateway_status(app.as_ref().clone()).await;
 
     let has_tools = body.get("tools").and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
         || body.get("functions").and_then(|f| f.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
@@ -1845,6 +1845,44 @@ pub fn parse_openrouter_models(json: &serde_json::Value, gated_set: &HashSet<Str
     ranked
 }
 
+/// Priority tier offset ensuring paid fallback candidates always rank strictly
+/// below all free models (free cloud: >= 0.0; local Ollama: -10.0 + iq/1000.0)
+/// while preserving descending intelligence ordering among paid candidates.
+pub const PAID_FALLBACK_PRIORITY_OFFSET: f32 = -1000.0;
+
+pub fn paid_fallback_priority(score: f32) -> f32 {
+    let sanitized = if score.is_finite() {
+        score.clamp(0.0, 900.0)
+    } else {
+        0.0
+    };
+    PAID_FALLBACK_PRIORITY_OFFSET + sanitized
+}
+
+pub fn build_static_paid_fallback_candidates(existing_models: &HashSet<String>) -> Vec<RankedModel> {
+    let fallback_paid = [
+        ("google/gemini-2.0-flash", 1_048_576),
+        ("anthropic/claude-3.5-haiku", 200_000),
+        ("openai/gpt-4o-mini", 128_000),
+    ];
+    let mut candidates = Vec::new();
+    for (paid_id, paid_ctx) in fallback_paid {
+        if !existing_models.contains(paid_id) {
+            let score = crate::model_db::MODEL_REGISTRY.get_score(paid_id);
+            candidates.push(RankedModel {
+                model: CloudModel {
+                    model: paid_id.to_string(),
+                    provider: "openrouter".to_string(),
+                    iq: score,
+                    context_length: Some(paid_ctx),
+                },
+                priority: paid_fallback_priority(score),
+            });
+        }
+    }
+    candidates
+}
+
 pub fn extract_paid_fallback_candidates(
     json: &serde_json::Value,
     gated_set: &HashSet<String>,
@@ -1906,7 +1944,7 @@ pub fn extract_paid_fallback_candidates(
                             iq: score,
                             context_length: Some(ctx),
                         },
-                        priority: score,
+                        priority: paid_fallback_priority(score),
                     });
                 }
             }
@@ -2181,25 +2219,7 @@ pub async fn fetch_live_routing_chain(app: &tauri::AppHandle) -> Vec<CloudModel>
                             paid_candidates = extract_paid_fallback_candidates(json, &gated_set, &existing);
                         }
                         if paid_candidates.is_empty() {
-                            let fallback_paid = [
-                                ("google/gemini-2.0-flash", 1_048_576),
-                                ("anthropic/claude-3.5-haiku", 200_000),
-                                ("openai/gpt-4o-mini", 128_000),
-                            ];
-                            for (paid_id, paid_ctx) in fallback_paid {
-                                if !ranked_chain.iter().any(|rm| rm.model.model == paid_id) {
-                                    let score = crate::model_db::MODEL_REGISTRY.get_score(paid_id);
-                                    ranked_chain.push(RankedModel {
-                                        model: CloudModel {
-                                            model: paid_id.to_string(),
-                                            provider: "openrouter".to_string(),
-                                            iq: score,
-                                            context_length: Some(paid_ctx),
-                                        },
-                                        priority: score,
-                                    });
-                                }
-                            }
+                            ranked_chain.extend(build_static_paid_fallback_candidates(&existing));
                         } else {
                             ranked_chain.extend(paid_candidates);
                         }
@@ -2855,14 +2875,17 @@ pub async fn start_frugallm_server(app: tauri::AppHandle) {
             }
             let _ = app.emit("frugallm_server_status", running_status);
 
-            let api_key = {
+            let (api_key, tool_gateway_config) = {
                 let state = app.state::<FrugalConfigState>();
                 let config = state.config.lock().await;
-                config.api_password.clone().unwrap_or_else(|| "frugallm".to_string())
+                (
+                    config.api_password.clone().unwrap_or_else(|| "frugallm".to_string()),
+                    config.tool_enforcing_gateway,
+                )
             };
             crate::commands::agents::sync_all_agent_configs(&app, actual_port, &api_key);
 
-            let is_tool_gateway_active = check_tool_gateway_status(app.clone()).await;
+            let is_tool_gateway_active = tool_gateway_config && check_tool_gateway_status(app.clone()).await;
             log_event(
                 &app,
                 "INFO",

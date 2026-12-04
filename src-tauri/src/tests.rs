@@ -3063,3 +3063,147 @@ HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bf
         let unk_val: serde_json::Value = serde_json::from_str(&unk_resp.unwrap()).unwrap();
         assert_eq!(unk_val["error"]["code"], -32601);
     }
+
+    #[test]
+    fn test_paid_fallback_candidates_always_rank_below_free_models() {
+        let google_payload = serde_json::json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.0-flash-lite",
+                    "supportedGenerationMethods": ["generateContent"],
+                    "inputTokenLimit": 1048576
+                }
+            ]
+        });
+
+        let openrouter_payload = serde_json::json!({
+            "data": [
+                {
+                    "id": "meta-llama/llama-3.3-70b-instruct:free",
+                    "pricing": { "prompt": "0", "completion": "0" },
+                    "context_length": 131072,
+                    "supported_parameters": ["tools"]
+                },
+                {
+                    "id": "deepseek/deepseek-r1",
+                    "pricing": { "prompt": "0.00000055", "completion": "0.00000219" },
+                    "context_length": 163840,
+                    "supported_parameters": ["tools"]
+                },
+                {
+                    "id": "openai/gpt-4o-mini",
+                    "pricing": { "prompt": "0.00000015", "completion": "0.00000060" },
+                    "context_length": 128000,
+                    "supported_parameters": ["tools"]
+                }
+            ]
+        });
+
+        let ollama_payload = serde_json::json!({
+            "models": [
+                { "name": "llama3:8b" }
+            ]
+        });
+
+        let gated_set = HashSet::new();
+        let mut ranked_chain = Vec::new();
+        ranked_chain.extend(parse_ollama_models(&ollama_payload));
+        ranked_chain.extend(parse_google_models(&google_payload));
+        ranked_chain.extend(parse_openrouter_models(&openrouter_payload, &gated_set));
+
+        let existing: HashSet<String> = ranked_chain.iter().map(|rm| rm.model.model.clone()).collect();
+        let paid_candidates = extract_paid_fallback_candidates(&openrouter_payload, &gated_set, &existing);
+        assert_eq!(paid_candidates.len(), 2);
+        assert!(
+            paid_candidates.iter().all(|c| c.priority < -10.0),
+            "paid fallback candidates must have priority strictly below free/local tiers"
+        );
+        ranked_chain.extend(paid_candidates);
+
+        // Unpinned: all free models (cloud + local Ollama) must rank ahead of higher-IQ paid models
+        let chain = sort_and_apply_overrides(ranked_chain.clone(), &[]);
+        let ids: Vec<&str> = chain.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "meta-llama/llama-3.3-70b-instruct:free",
+                "gemini-2.0-flash-lite",
+                "llama3:8b",
+                "deepseek/deepseek-r1",
+                "openai/gpt-4o-mini",
+            ]
+        );
+        // True IQ score must be preserved on paid CloudModel entries for UI display
+        assert!(chain[3].iq > chain[0].iq, "deepseek-r1 IQ should exceed free models while still ranking below them");
+        assert!(chain[3].iq > chain[4].iq, "paid fallback tier should stay sorted descending by IQ");
+
+        // Explicit manual override can still pin a paid model to slot 0 while unpinned paid models stay last
+        let pinned_chain = sort_and_apply_overrides(
+            ranked_chain,
+            &["deepseek/deepseek-r1".to_string()],
+        );
+        let pinned_ids: Vec<&str> = pinned_chain.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(pinned_ids[0], "deepseek/deepseek-r1");
+        assert_eq!(pinned_ids[1], "meta-llama/llama-3.3-70b-instruct:free");
+        assert_eq!(pinned_ids[2], "gemini-2.0-flash-lite");
+        assert_eq!(pinned_ids[3], "llama3:8b");
+        assert_eq!(pinned_ids[4], "openai/gpt-4o-mini");
+    }
+
+    #[test]
+    fn test_static_paid_fallback_ranks_below_free_models_and_deduplicates() {
+        let google_payload = serde_json::json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.0-flash-lite",
+                    "supportedGenerationMethods": ["generateContent"],
+                    "inputTokenLimit": 1048576
+                }
+            ]
+        });
+
+        let mut ranked_chain = parse_google_models(&google_payload);
+        let mut existing: HashSet<String> = ranked_chain.iter().map(|rm| rm.model.model.clone()).collect();
+        existing.insert("openai/gpt-4o-mini".to_string());
+
+        let static_paid = build_static_paid_fallback_candidates(&existing);
+        let static_ids: Vec<&str> = static_paid.iter().map(|c| c.model.model.as_str()).collect();
+        assert!(!static_ids.contains(&"openai/gpt-4o-mini"));
+        assert!(static_ids.contains(&"google/gemini-2.0-flash"));
+        assert!(static_ids.contains(&"anthropic/claude-3.5-haiku"));
+        assert!(static_paid.iter().all(|c| c.priority < -10.0));
+
+        ranked_chain.extend(static_paid);
+        let chain = sort_and_apply_overrides(ranked_chain, &[]);
+        let ids: Vec<&str> = chain.iter().map(|m| m.model.as_str()).collect();
+        // gemini-2.0-flash-lite (free, IQ 63) must rank ahead of paid gemini-2.0-flash (IQ 70)
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-2.0-flash-lite",
+                "google/gemini-2.0-flash",
+                "anthropic/claude-3.5-haiku",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_paid_fallback_priority_hostile_scores_never_exceed_free_tier() {
+        let hostile_scores = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10_000.0, -500.0, 0.0];
+        for score in hostile_scores {
+            let p = paid_fallback_priority(score);
+            assert!(p.is_finite(), "paid_fallback_priority({}) must be finite", score);
+            assert!(p < -10.0, "paid_fallback_priority({}) = {} must remain below free/local tiers", score, p);
+        }
+        assert!(paid_fallback_priority(89.0) > paid_fallback_priority(70.0));
+        assert!(paid_fallback_priority(70.0) > paid_fallback_priority(58.0));
+    }
+
+    #[test]
+    fn test_frugal_config_tool_enforcing_gateway_defaults_false() {
+        let config = FrugalConfig::default();
+        assert!(!config.tool_enforcing_gateway);
+
+        let parsed: FrugalConfig = serde_json::from_str(r#"{"port": 61721}"#).unwrap();
+        assert!(!parsed.tool_enforcing_gateway);
+    }
