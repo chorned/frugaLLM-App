@@ -3012,7 +3012,16 @@ HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bf
 
     #[tokio::test]
     async fn test_mcp_restart_service_and_errors() {
-        let ctx = crate::mcp::McpContext::new_standalone(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_file = tmp.path().join("frugal_config.json");
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut isolated_cfg = crate::state::FrugalConfig::default();
+        isolated_cfg.port = closed_port;
+        std::fs::write(&cfg_file, serde_json::to_string(&isolated_cfg).unwrap()).unwrap();
+        let ctx = crate::mcp::McpContext::new_standalone(Some(cfg_file));
 
         // Call with invalid service name
         let invalid_req = serde_json::json!({

@@ -110,17 +110,20 @@ impl McpContext {
             }
         }
 
-        // Check if a local proxy instance is running on http://127.0.0.1:{current_port}
-        let current_cfg = self.read_config().await;
-        let ipc_url = format!("http://127.0.0.1:{}/__tauri_ipc__", current_cfg.port);
-        let ipc_payload = json!({
-            "cmd": "set_frugallm_config",
-            "args": new_cfg
-        });
+        // When operating against the system config (no explicit isolated config_path override),
+        // check if a local proxy instance is running on http://127.0.0.1:{current_port}
+        if self.config_path.is_none() {
+            let current_cfg = self.read_config().await;
+            let ipc_url = format!("http://127.0.0.1:{}/__tauri_ipc__", current_cfg.port);
+            let ipc_payload = json!({
+                "cmd": "set_frugallm_config",
+                "args": new_cfg
+            });
 
-        if let Ok(res) = self.http_client.post(&ipc_url).json(&ipc_payload).send().await {
-            if res.status().is_success() {
-                return Ok(());
+            if let Ok(res) = self.http_client.post(&ipc_url).json(&ipc_payload).send().await {
+                if res.status().is_success() {
+                    return Ok(());
+                }
             }
         }
 
@@ -132,9 +135,11 @@ impl McpContext {
             let serialized = serde_json::to_string_pretty(new_cfg).map_err(|e| e.to_string())?;
             std::fs::write(&path, serialized).map_err(|e| e.to_string())?;
 
-            if let Some(home) = dirs::home_dir() {
-                let pass = new_cfg.api_password.clone().unwrap_or_else(|| "frugallm".to_string());
-                sync_agent_configs_standalone(&home, new_cfg.port, &pass);
+            if self.config_path.is_none() {
+                if let Some(home) = dirs::home_dir() {
+                    let pass = new_cfg.api_password.clone().unwrap_or_else(|| "frugallm".to_string());
+                    sync_agent_configs_standalone(&home, new_cfg.port, &pass);
+                }
             }
             return Ok(());
         }
