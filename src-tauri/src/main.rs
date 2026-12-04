@@ -10,6 +10,7 @@ pub mod proxy;
 pub mod commands;
 pub mod tray;
 pub mod lifecycle;
+pub mod mcp;
 #[cfg(test)]
 mod tests;
 
@@ -43,6 +44,20 @@ fn main() {
             let _ = std::fs::remove_dir_all(h.join(".hermes"));
             let _ = std::fs::remove_dir_all(h.join(".ollama"));
         }
+    }
+
+    if args.iter().any(|a| a == "mcp" || a == "--mcp") {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to create tokio runtime for mcp");
+        rt.block_on(async {
+            let ctx = crate::mcp::McpContext::new_standalone(None);
+            if let Err(e) = crate::mcp::run_stdio_server(ctx).await {
+                eprintln!("FrugaLLM MCP error: {}", e);
+            }
+        });
+        return;
     }
 
     let app = tauri::Builder::default()

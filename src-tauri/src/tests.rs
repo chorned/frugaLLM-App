@@ -2883,3 +2883,183 @@ HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bf
         assert_eq!(parsed.target, "openrouter");
         assert!(parsed.is_active);
     }
+
+    #[tokio::test]
+    async fn test_mcp_initialize_and_ping() {
+        let ctx = crate::mcp::McpContext::new_standalone(None);
+
+        // Test initialize request
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "antigravity", "version": "1.0.0" }
+            }
+        });
+        let resp = crate::mcp::handle_mcp_message(&init_req.to_string(), &ctx).await;
+        assert!(resp.is_some(), "initialize should return a response");
+        let val: serde_json::Value = serde_json::from_str(&resp.unwrap()).unwrap();
+        assert_eq!(val["id"], 1);
+        assert_eq!(val["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(val["result"]["serverInfo"]["name"], "frugallm-mcp");
+        assert!(val["result"]["capabilities"]["tools"].is_object());
+
+        // Test notifications/initialized (notification -> returns None)
+        let notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let resp_notif = crate::mcp::handle_mcp_message(&notif.to_string(), &ctx).await;
+        assert!(resp_notif.is_none(), "notifications should not return a response");
+
+        // Test ping request
+        let ping_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        });
+        let ping_resp = crate::mcp::handle_mcp_message(&ping_req.to_string(), &ctx).await;
+        assert!(ping_resp.is_some());
+        let ping_val: serde_json::Value = serde_json::from_str(&ping_resp.unwrap()).unwrap();
+        assert_eq!(ping_val["id"], 2);
+        assert!(ping_val["result"].is_object());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tools_list() {
+        let ctx = crate::mcp::McpContext::new_standalone(None);
+        let list_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "list-1",
+            "method": "tools/list"
+        });
+        let resp = crate::mcp::handle_mcp_message(&list_req.to_string(), &ctx).await;
+        assert!(resp.is_some());
+        let val: serde_json::Value = serde_json::from_str(&resp.unwrap()).unwrap();
+        assert_eq!(val["id"], "list-1");
+        let tools = val["result"]["tools"].as_array().expect("tools array");
+        let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+
+        assert!(tool_names.contains(&"frugallm_get_config"));
+        assert!(tool_names.contains(&"frugallm_update_config"));
+        assert!(tool_names.contains(&"frugallm_get_services"));
+        assert!(tool_names.contains(&"frugallm_restart_service"));
+        assert!(tool_names.contains(&"frugallm_get_models"));
+        assert!(tool_names.contains(&"frugallm_test_connection"));
+        assert!(tool_names.contains(&"frugallm_get_telemetry"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_get_and_update_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_file = tmp.path().join("frugal_config.json");
+        let mut initial_config = crate::state::FrugalConfig::default();
+        initial_config.port = 61721;
+        initial_config.bind_all_interfaces = false;
+        std::fs::write(&config_file, serde_json::to_string(&initial_config).unwrap()).unwrap();
+
+        let ctx = crate::mcp::McpContext::new_standalone(Some(config_file.clone()));
+
+        // Call frugallm_get_config
+        let get_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "frugallm_get_config",
+                "arguments": {}
+            }
+        });
+        let get_resp = crate::mcp::handle_mcp_message(&get_req.to_string(), &ctx).await;
+        assert!(get_resp.is_some());
+        let get_val: serde_json::Value = serde_json::from_str(&get_resp.unwrap()).unwrap();
+        assert_eq!(get_val["id"], 10);
+        let content_text = get_val["result"]["content"][0]["text"].as_str().unwrap();
+        let fetched_cfg: crate::state::FrugalConfig = serde_json::from_str(content_text).unwrap();
+        assert_eq!(fetched_cfg.port, 61721);
+
+        // Call frugallm_update_config
+        let update_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "frugallm_update_config",
+                "arguments": {
+                    "port": 61725,
+                    "bind_all_interfaces": true,
+                    "enable_paid_fallback": false
+                }
+            }
+        });
+        let update_resp = crate::mcp::handle_mcp_message(&update_req.to_string(), &ctx).await;
+        assert!(update_resp.is_some());
+        let update_val: serde_json::Value = serde_json::from_str(&update_resp.unwrap()).unwrap();
+        assert_eq!(update_val["id"], 11);
+        let update_text = update_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(update_text.contains("restarting") || update_text.contains("61725"));
+
+        // Verify config updated on disk
+        let saved_json = std::fs::read_to_string(&config_file).unwrap();
+        let saved_cfg: crate::state::FrugalConfig = serde_json::from_str(&saved_json).unwrap();
+        assert_eq!(saved_cfg.port, 61725);
+        assert!(saved_cfg.bind_all_interfaces);
+        assert!(!saved_cfg.enable_paid_fallback);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_restart_service_and_errors() {
+        let ctx = crate::mcp::McpContext::new_standalone(None);
+
+        // Call with invalid service name
+        let invalid_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "frugallm_restart_service",
+                "arguments": {
+                    "service": "unknown_service_xyz"
+                }
+            }
+        });
+        let invalid_resp = crate::mcp::handle_mcp_message(&invalid_req.to_string(), &ctx).await;
+        assert!(invalid_resp.is_some());
+        let val: serde_json::Value = serde_json::from_str(&invalid_resp.unwrap()).unwrap();
+        assert!(val["result"]["isError"].as_bool().unwrap_or(false) || !val["error"].is_null());
+
+        // Call with valid service name "proxy"
+        let proxy_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "frugallm_restart_service",
+                "arguments": {
+                    "service": "proxy"
+                }
+            }
+        });
+        let proxy_resp = crate::mcp::handle_mcp_message(&proxy_req.to_string(), &ctx).await;
+        assert!(proxy_resp.is_some());
+
+        // Parse error test (malformed JSON)
+        let parse_err = crate::mcp::handle_mcp_message("invalid json syntax", &ctx).await;
+        assert!(parse_err.is_some());
+        let parse_val: serde_json::Value = serde_json::from_str(&parse_err.unwrap()).unwrap();
+        assert_eq!(parse_val["error"]["code"], -32700);
+
+        // Unknown method test
+        let unknown_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "non_existent_method"
+        });
+        let unk_resp = crate::mcp::handle_mcp_message(&unknown_req.to_string(), &ctx).await;
+        assert!(unk_resp.is_some());
+        let unk_val: serde_json::Value = serde_json::from_str(&unk_resp.unwrap()).unwrap();
+        assert_eq!(unk_val["error"]["code"], -32601);
+    }
