@@ -130,3 +130,32 @@ jobs:
         env:
           WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=0 --no-sandbox --disable-gpu --disable-dev-shm-usage --remote-allow-origins=*'
         run: npm run test:smoke
+
+  publish:
+    name: Publish Full Release
+    needs: [release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Publish release with release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v$(jq -r '.version' package.json)"
+          echo "Publishing release for tag: ${TAG}"
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1)
+          if [ -z "${RELEASE_ID}" ]; then
+            echo "ERROR: Could not locate draft release for tag ${TAG}"
+            exit 1
+          fi
+          BODY=$(cat production_artifacts/release_notes.md)
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -f name="FrugaLLM ${TAG}" \
+            -f body="${BODY}" \
+            -F draft=false \
+            -F prerelease=false \
+            -F make_latest="true"
