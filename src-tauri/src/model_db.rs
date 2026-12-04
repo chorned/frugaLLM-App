@@ -429,7 +429,7 @@ impl ModelIntelligenceRegistry {
             for (k, v) in new_scores {
                 if v.score.is_finite() && v.score > 0.0 {
                     let entry = guard.entry(k).or_insert(ModelScore { score: v.score });
-                    if v.score != entry.score {
+                    if v.score > entry.score {
                         entry.score = v.score;
                     }
                 }
