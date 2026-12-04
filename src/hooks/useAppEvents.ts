@@ -21,6 +21,18 @@ interface UseAppEventsProps {
   setRoutingChain?: (chain: any[]) => void;
 }
 
+function isSameHardwareProfile(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.is_unified === b.is_unified &&
+    a.dedicated_vram === b.dedicated_vram &&
+    a.system_ram === b.system_ram &&
+    a.execution_ceiling === b.execution_ceiling &&
+    a.os_architecture === b.os_architecture
+  );
+}
+
 export function useAppEvents({
   memoryRef,
   setLatestTelemetry,
@@ -40,6 +52,10 @@ export function useAppEvents({
   useEffect(() => {
     let disposed = false;
     const cleanups: (() => void)[] = [];
+    let lastHardwareProfile: any = null;
+    let lastOllamaStatus: string | undefined;
+    let lastOllamaModel: string | undefined;
+    let bufferedHiddenTelemetry: any = null;
 
     const registerListener = (promise: Promise<() => void>) => {
       promise.then(unlisten => {
@@ -51,28 +67,70 @@ export function useAppEvents({
       }).catch(console.error);
     };
 
-    const setupTelemetryListener = async () => {
-      let unlisten = await listen<any>('telemetry_update', (event) => {
-        setLatestTelemetry(event.payload);
-        if (event.payload) {
-          memoryRef.current.setLatestTelemetry(event.payload);
-          if (event.payload.hardware_profile) {
-            setHardwareProfile(event.payload.hardware_profile);
-            memoryRef.current.setHardwareProfile(event.payload.hardware_profile);
-          }
-          if (event.payload.hardware?.vram_total) {
-            memoryRef.current.setDetectedVramGb(Math.round(event.payload.hardware.vram_total / 1024 / 1024 / 1024));
+    const applyTelemetryState = (payload: any) => {
+      setLatestTelemetry(payload);
+      if (payload) {
+        memoryRef.current.setLatestTelemetry(payload);
+        if (payload.hardware_profile && !isSameHardwareProfile(lastHardwareProfile, payload.hardware_profile)) {
+          lastHardwareProfile = payload.hardware_profile;
+          setHardwareProfile(payload.hardware_profile);
+          memoryRef.current.setHardwareProfile(payload.hardware_profile);
+        }
+        if (payload.hardware?.vram_total) {
+          const roundedGb = Math.round(payload.hardware.vram_total / 1024 / 1024 / 1024);
+          if (memoryRef.current.detectedVramGb !== roundedGb) {
+            memoryRef.current.setDetectedVramGb(roundedGb);
           }
         }
-        const status = event.payload?.ollama?.status;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && bufferedHiddenTelemetry) {
+        const pending = bufferedHiddenTelemetry;
+        bufferedHiddenTelemetry = null;
+        applyTelemetryState(pending);
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      cleanups.push(() => document.removeEventListener('visibilitychange', handleVisibilityChange));
+    }
+
+    const setupTelemetryListener = async () => {
+      let unlisten = await listen<any>('telemetry_update', (event) => {
+        const payload = event.payload;
+        const status = payload?.ollama?.status;
+        const modelName = payload?.ollama?.model_name;
+        const statusOrModelChanged = status !== lastOllamaStatus || modelName !== lastOllamaModel;
+        lastOllamaStatus = status;
+        lastOllamaModel = modelName;
+
+        const isHidden = typeof document !== 'undefined' && document.hidden === true;
+        if (isHidden && !statusOrModelChanged) {
+          bufferedHiddenTelemetry = payload;
+        } else {
+          bufferedHiddenTelemetry = null;
+          applyTelemetryState(payload);
+        }
+
         if (status === 'active' || status === 'idle') {
           setIsOllamaInstalled(true);
-          setNodes(nds => nds.map(n => n.id === 'node-ollama' && n.data.status !== 'active' ? { ...n, data: { ...n.data, status: 'active' } } : n));
-          if (event.payload?.ollama?.model_name) {
-            memoryRef.current.setActiveModelName(event.payload.ollama.model_name);
+          setNodes(nds =>
+            nds.some(n => n.id === 'node-ollama' && n.data.status !== 'active')
+              ? nds.map(n => n.id === 'node-ollama' && n.data.status !== 'active' ? { ...n, data: { ...n.data, status: 'active' } } : n)
+              : nds
+          );
+          if (modelName) {
+            memoryRef.current.setActiveModelName(modelName);
           }
         } else if (status === 'offline') {
-          setNodes(nds => nds.map(n => n.id === 'node-ollama' && n.data.status !== 'needs_activation' ? { ...n, data: { ...n.data, status: 'needs_activation' } } : n));
+          setNodes(nds =>
+            nds.some(n => n.id === 'node-ollama' && n.data.status !== 'needs_activation')
+              ? nds.map(n => n.id === 'node-ollama' && n.data.status !== 'needs_activation' ? { ...n, data: { ...n.data, status: 'needs_activation' } } : n)
+              : nds
+          );
         }
       });
       return unlisten;
@@ -160,23 +218,20 @@ export function useAppEvents({
       const { provider, status } = event.payload || {};
       if (!provider) return;
       const targetId = `node-${provider}`;
-      setNodes(nds => nds.map(n => {
-        if (n.id === targetId) {
-          return {
-            ...n,
-            data: {
-              ...n.data,
-              lastStatus: status
-            }
-          };
-        }
-        return n;
-      }));
+      setNodes(nds =>
+        nds.some(n => n.id === targetId && n.data.lastStatus !== status)
+          ? nds.map(n => n.id === targetId ? { ...n, data: { ...n.data, lastStatus: status } } : n)
+          : nds
+      );
     }));
 
     registerListener(listen('ollama_uninstalled', () => {
       setIsOllamaInstalled(false);
-      setNodes(nds => nds.map(n => n.id === 'node-ollama' ? { ...n, data: { ...n.data, status: 'ready' } } : n));
+      setNodes(nds =>
+        nds.some(n => n.id === 'node-ollama' && n.data.status !== 'ready')
+          ? nds.map(n => n.id === 'node-ollama' ? { ...n, data: { ...n.data, status: 'ready' } } : n)
+          : nds
+      );
     }));
 
     return () => {

@@ -214,10 +214,21 @@ impl ModelIntelligenceRegistry {
                 id = format!("google/{}", id);
             } else if id.starts_with("claude-") {
                 id = format!("anthropic/{}", id);
-            } else if id.starts_with("gpt-") || id.starts_with("o1") || id.starts_with("o3") {
+            } else if id.starts_with("gpt-")
+                || id.starts_with("o1")
+                || id.starts_with("o3")
+                || id.starts_with("o4")
+                || id.starts_with("o5")
+            {
                 id = format!("openai/{}", id);
             } else if id.starts_with("llama-") {
                 id = format!("meta-llama/{}", id);
+            } else if id.starts_with("deepseek-") {
+                id = format!("deepseek/{}", id);
+            } else if id.starts_with("qwen-") || id.starts_with("qwen") {
+                id = format!("qwen/{}", id);
+            } else if id.starts_with("mistral-") || id.starts_with("codestral") {
+                id = format!("mistralai/{}", id);
             }
         }
 
@@ -307,6 +318,92 @@ impl ModelIntelligenceRegistry {
             if normalized.contains("-flash") || normalized.ends_with("/gemini-flash") {
                 return 72.0;
             }
+            return 70.0;
+        }
+        if normalized.starts_with("google/gemma-") {
+            if normalized.contains("31b") || normalized.contains("27b") {
+                return 62.0;
+            }
+            if normalized.contains("26b") || normalized.contains("12b") || normalized.contains("9b") {
+                return 52.0;
+            }
+            return 40.0;
+        }
+        if normalized.starts_with("anthropic/claude-") {
+            if normalized.contains("opus") {
+                return 88.0;
+            }
+            if normalized.contains("sonnet") {
+                return 85.0;
+            }
+            if normalized.contains("haiku") {
+                return 60.0;
+            }
+            return 75.0;
+        }
+        if normalized.starts_with("openai/") {
+            let bare = normalized.trim_start_matches("openai/");
+            if bare.starts_with("gpt-")
+                || bare.starts_with("o1")
+                || bare.starts_with("o3")
+                || bare.starts_with("o4")
+                || bare.starts_with("o5")
+            {
+                if bare.contains("mini") || bare.contains("nano") {
+                    return 64.0;
+                }
+                if bare.starts_with("o1")
+                    || bare.starts_with("o3")
+                    || bare.starts_with("o4")
+                    || bare.starts_with("o5")
+                    || bare.contains("-pro")
+                {
+                    return 86.0;
+                }
+                return 80.0;
+            }
+        }
+        if normalized.starts_with("deepseek/") {
+            if normalized.contains("-r1") || normalized.contains("-r2") || normalized.contains("reasoner") {
+                return 88.0;
+            }
+            if normalized.contains("chat") || normalized.contains("-v3") || normalized.contains("-v4") {
+                return 80.0;
+            }
+            return 72.0;
+        }
+        if normalized.starts_with("meta-llama/llama-") {
+            if normalized.contains("405b") || normalized.contains("behemoth") || normalized.contains("maverick") {
+                return 82.0;
+            }
+            if normalized.contains("70b") || normalized.contains("scout") {
+                return 72.0;
+            }
+            if normalized.contains("8b") || normalized.contains("11b") {
+                return 52.0;
+            }
+            return 55.0;
+        }
+        if normalized.starts_with("qwen/") {
+            if normalized.contains("coder") {
+                return 74.0;
+            }
+            if normalized.contains("72b") || normalized.contains("110b") || normalized.contains("235b") || normalized.contains("max") {
+                return 78.0;
+            }
+            if normalized.contains("32b") {
+                return 72.0;
+            }
+            return 58.0;
+        }
+        if normalized.starts_with("mistralai/") {
+            if normalized.contains("large") {
+                return 78.0;
+            }
+            if normalized.contains("codestral") {
+                return 72.0;
+            }
+            return 58.0;
         }
 
         // Return 0.0 for unbenchmarked models so they fall below proven models
@@ -327,13 +424,93 @@ impl ModelIntelligenceRegistry {
         });
     }
 
-    #[allow(dead_code)]
     pub fn update_scores(&self, new_scores: HashMap<String, ModelScore>) {
-        let mut guard = self.scores.write().unwrap();
-        for (k, v) in new_scores {
-            guard.insert(k, v);
+        if let Ok(mut guard) = self.scores.write() {
+            for (k, v) in new_scores {
+                if v.score.is_finite() && v.score > 0.0 {
+                    let entry = guard.entry(k).or_insert(ModelScore { score: v.score });
+                    if v.score != entry.score {
+                        entry.score = v.score;
+                    }
+                }
+            }
         }
     }
+}
+
+pub fn strip_benchmark_date_suffix(slug: &str) -> Option<&str> {
+    if slug.len() > 9 {
+        let idx = slug.len() - 9;
+        if slug.is_char_boundary(idx) {
+            let suffix = &slug[idx..];
+            if suffix.starts_with('-') && suffix[1..].chars().all(|c| c.is_ascii_digit()) {
+                return Some(&slug[..idx]);
+            }
+        }
+    }
+    if slug.len() > 11 {
+        let idx = slug.len() - 11;
+        if slug.is_char_boundary(idx) {
+            let suffix = &slug[idx..];
+            let parts: Vec<&str> = suffix.split('-').collect();
+            if parts.len() == 4
+                && parts[0].is_empty()
+                && parts[1].len() == 4 && parts[1].chars().all(|c| c.is_ascii_digit())
+                && parts[2].len() == 2 && parts[2].chars().all(|c| c.is_ascii_digit())
+                && parts[3].len() == 2 && parts[3].chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(&slug[..idx]);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_openrouter_benchmarks_json(json: &serde_json::Value) -> HashMap<String, ModelScore> {
+    fn insert_max(scores: &mut HashMap<String, ModelScore>, key: &str, score: f32) {
+        if let Some(existing) = scores.get_mut(key) {
+            if score > existing.score {
+                existing.score = score;
+            }
+        } else {
+            scores.insert(key.to_string(), ModelScore { score });
+        }
+    }
+
+    let mut scores = HashMap::new();
+    if let Some(data) = json.get("data").and_then(|d| d.as_array()) {
+        let mut temp_scores: HashMap<String, Vec<f32>> = HashMap::new();
+        for item in data {
+            if let Some(slug) = item.get("model_permaslug").and_then(|s| s.as_str()) {
+                if let Some(ii) = item.get("intelligence_index").and_then(|v| v.as_f64()) {
+                    let val = ii as f32;
+                    if val.is_finite() && (0.0..=200.0).contains(&val) {
+                        temp_scores.entry(slug.to_string()).or_default().push(val);
+                    }
+                }
+            }
+        }
+
+        for (slug, vals) in temp_scores {
+            if vals.is_empty() {
+                continue;
+            }
+            let avg = vals.iter().sum::<f32>() / (vals.len() as f32);
+            if avg >= 30.0 {
+                insert_max(&mut scores, &slug, avg);
+                if let Some(stripped) = strip_benchmark_date_suffix(&slug) {
+                    insert_max(&mut scores, stripped, avg);
+                    if let Some(bare) = stripped.split('/').nth(1) {
+                        insert_max(&mut scores, bare, avg);
+                    }
+                }
+                if let Some(bare) = slug.split('/').nth(1) {
+                    insert_max(&mut scores, bare, avg);
+                }
+            }
+        }
+    }
+    scores
 }
 
 #[cfg(test)]

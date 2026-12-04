@@ -237,6 +237,93 @@ fn sanitize_reprimand_chunk(bytes: &[u8], app: &tauri::AppHandle) -> axum::body:
     axum::body::Bytes::copy_from_slice(bytes)
 }
 
+#[derive(Clone, Debug)]
+struct OllamaRuntimeProbe {
+    running: bool,
+    viable: bool,
+    default_model: String,
+    has_prewarmed_active: bool,
+}
+
+async fn probe_ollama_runtime(client: &reqwest::Client) -> OllamaRuntimeProbe {
+    let mut running = false;
+    let mut viable = false;
+    let mut default_model = "llama3:8b".to_string();
+    let mut has_prewarmed_active = false;
+
+    if let Ok(tags_res) = client
+        .get("http://127.0.0.1:11434/api/tags")
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+    {
+        if tags_res.status().is_success() {
+            running = true;
+            if let Ok(tags_json) = tags_res.json::<Value>().await {
+                if let Some(models) = tags_json.get("models").and_then(|m| m.as_array()) {
+                    for model in models {
+                        if let Some(name) = model.get("name").and_then(|n| n.as_str()) {
+                            if !name.contains("frugallm-active") {
+                                default_model = name.to_string();
+                                break;
+                            }
+                        }
+                    }
+                    if !models.is_empty() {
+                        viable = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if running {
+        if let Ok(ps_res) = client
+            .get("http://127.0.0.1:11434/api/ps")
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+        {
+            if let Ok(ps_json) = ps_res.json::<Value>().await {
+                if let Some(models) = ps_json.get("models").and_then(|m| m.as_array()) {
+                    if let Some(first) = models.first() {
+                        if let Some(name) = first.get("name").and_then(|n| n.as_str()) {
+                            if !name.is_empty() {
+                                viable = true;
+                            }
+                        }
+                    }
+                    has_prewarmed_active = models.iter().any(|m| {
+                        m.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|n| n.starts_with("frugallm-active"))
+                            .unwrap_or(false)
+                    });
+                }
+            }
+        }
+    }
+
+    OllamaRuntimeProbe {
+        running,
+        viable,
+        default_model,
+        has_prewarmed_active,
+    }
+}
+
+fn shared_proxy_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .tcp_keepalive(std::time::Duration::from_secs(15))
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 async fn try_ollama(
     app: &tauri::AppHandle,
     client: &reqwest::Client,
@@ -244,6 +331,7 @@ async fn try_ollama(
     source: &str,
     ollama_model: &str,
     ttft_limit: std::time::Duration,
+    prewarmed_active_hint: Option<bool>,
 ) -> Result<axum::response::Response, String> {
     let mut body = body.clone();
 
@@ -251,14 +339,22 @@ async fn try_ollama(
     // target frugallm-active under the hood to leverage the prewarmed 128k context instance without cold reloads.
     let mut resolved_model = ollama_model.to_string();
     if resolved_model != "frugallm-active" {
-        if let Ok(ps_res) = client.get("http://127.0.0.1:11434/api/ps").timeout(std::time::Duration::from_millis(1500)).send().await {
-            if let Ok(ps_json) = ps_res.json::<Value>().await {
-                if let Some(loaded) = ps_json.get("models").and_then(|m| m.as_array()) {
-                    if loaded.iter().any(|m| m.get("name").and_then(|n| n.as_str()).map(|n| n.starts_with("frugallm-active")).unwrap_or(false)) {
-                        resolved_model = "frugallm-active".to_string();
+        let has_active = match prewarmed_active_hint {
+            Some(flag) => flag,
+            None => {
+                let mut found = false;
+                if let Ok(ps_res) = client.get("http://127.0.0.1:11434/api/ps").timeout(std::time::Duration::from_millis(1500)).send().await {
+                    if let Ok(ps_json) = ps_res.json::<Value>().await {
+                        if let Some(loaded) = ps_json.get("models").and_then(|m| m.as_array()) {
+                            found = loaded.iter().any(|m| m.get("name").and_then(|n| n.as_str()).map(|n| n.starts_with("frugallm-active")).unwrap_or(false));
+                        }
                     }
                 }
+                found
             }
+        };
+        if has_active {
+            resolved_model = "frugallm-active".to_string();
         }
     }
 
@@ -1174,53 +1270,8 @@ async fn chat_completions(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .tcp_keepalive(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    
-    // Determine if Ollama is viable and running
-    let mut ollama_running = false;
-    let mut ollama_viable = false;
-    let mut ollama_model = "llama3:8b".to_string();
-    
-    if let Ok(tags_res) = client.get("http://127.0.0.1:11434/api/tags").timeout(std::time::Duration::from_secs(2)).send().await {
-        if tags_res.status().is_success() {
-            ollama_running = true;
-            if let Ok(tags_json) = tags_res.json::<Value>().await {
-                if let Some(models) = tags_json.get("models").and_then(|m| m.as_array()) {
-                    for model in models {
-                        if let Some(name) = model.get("name").and_then(|n| n.as_str()) {
-                            if !name.contains("frugallm-active") {
-                                ollama_model = name.to_string();
-                                break;
-                            }
-                        }
-                    }
-                    if !models.is_empty() {
-                        ollama_viable = true;
-                    }
-                }
-            }
-        }
-    }
-    
-    if ollama_running {
-        if let Ok(ps_res) = client.get("http://127.0.0.1:11434/api/ps").timeout(std::time::Duration::from_secs(2)).send().await {
-            if let Ok(ps_json) = ps_res.json::<Value>().await {
-                if let Some(models) = ps_json.get("models").and_then(|m| m.as_array()) {
-                    if let Some(first) = models.first() {
-                        if let Some(name) = first.get("name").and_then(|n| n.as_str()) {
-                            if !name.is_empty() {
-                                ollama_viable = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let client = shared_proxy_http_client();
+    let mut ollama_probe: Option<OllamaRuntimeProbe> = None;
 
     let original_model = body.get("model").and_then(|m| m.as_str()).unwrap_or("");
     let user_agent = headers.get("user-agent").and_then(|h| h.to_str().ok()).unwrap_or("").to_lowercase();
@@ -1355,10 +1406,14 @@ async fn chat_completions(
         );
 
         if target_model.provider == "ollama" {
-            if !ollama_running {
+            let probe = match ollama_probe {
+                Some(ref p) => p,
+                None => ollama_probe.insert(probe_ollama_runtime(client).await),
+            };
+            if !probe.running {
                 continue;
             }
-            match try_ollama(&app, &client, &body, &source, &target_model.model, fast_ttft_limit).await {
+            match try_ollama(&app, client, &body, &source, &target_model.model, fast_ttft_limit, Some(probe.has_prewarmed_active)).await {
                 Ok(response) => return response,
                 Err(e) => {
                     let _ = app.emit("proxy_model_error", ProxyModelErrorPayload {
@@ -1379,7 +1434,7 @@ async fn chat_completions(
                 }
             }
         } else {
-            match try_cloud_provider(&app, &client, &body, &source, target_model, fast_ttft_limit).await {
+            match try_cloud_provider(&app, client, &body, &source, target_model, fast_ttft_limit).await {
                 Ok(response) => return response,
                 Err(e) => {
                     let _ = app.emit("proxy_model_error", ProxyModelErrorPayload {
@@ -1451,10 +1506,14 @@ async fn chat_completions(
             );
 
             if target_model.provider == "ollama" {
-                if !ollama_running {
+                let probe = match ollama_probe {
+                    Some(ref p) => p,
+                    None => ollama_probe.insert(probe_ollama_runtime(client).await),
+                };
+                if !probe.running {
                     continue;
                 }
-                match try_ollama(&app, &client, &body, &source, &target_model.model, LAST_RESORT_LIMIT).await {
+                match try_ollama(&app, client, &body, &source, &target_model.model, LAST_RESORT_LIMIT, Some(probe.has_prewarmed_active)).await {
                     Ok(response) => {
                         if let Some(health_state) = app.try_state::<ProviderHealthState>() {
                             let mut m_cooldowns = health_state.model_cooldowns.write().await;
@@ -1479,7 +1538,7 @@ async fn chat_completions(
                     }
                 }
             } else {
-                match try_cloud_provider(&app, &client, &body, &source, target_model, LAST_RESORT_LIMIT).await {
+                match try_cloud_provider(&app, client, &body, &source, target_model, LAST_RESORT_LIMIT).await {
                     Ok(response) => {
                         if let Some(health_state) = app.try_state::<ProviderHealthState>() {
                             let mut m_cooldowns = health_state.model_cooldowns.write().await;
@@ -1507,14 +1566,20 @@ async fn chat_completions(
         }
     }
 
-    if chain.is_empty() && ollama_viable {
-        // Fallback when dynamic roster chain is empty on cold start
-        match try_ollama(&app, &client, &body, &source, &ollama_model, fast_ttft_limit).await {
-            Ok(response) => return response,
-            Err(_) => {
-                match try_ollama(&app, &client, &body, &source, &ollama_model, LAST_RESORT_LIMIT).await {
-                    Ok(response) => return response,
-                    Err(e) => errors.push(format!("Ollama cold fallback failed: {}", e)),
+    if chain.is_empty() {
+        let probe = match ollama_probe {
+            Some(ref p) => p.clone(),
+            None => probe_ollama_runtime(client).await,
+        };
+        if probe.viable {
+            // Fallback when dynamic roster chain is empty on cold start
+            match try_ollama(&app, client, &body, &source, &probe.default_model, fast_ttft_limit, Some(probe.has_prewarmed_active)).await {
+                Ok(response) => return response,
+                Err(_) => {
+                    match try_ollama(&app, client, &body, &source, &probe.default_model, LAST_RESORT_LIMIT, Some(probe.has_prewarmed_active)).await {
+                        Ok(response) => return response,
+                        Err(e) => errors.push(format!("Ollama cold fallback failed: {}", e)),
+                    }
                 }
             }
         }
@@ -2011,6 +2076,45 @@ pub fn parse_ollama_models(json: &serde_json::Value) -> Vec<RankedModel> {
     ranked
 }
 
+static LAST_BENCHMARK_REFRESH_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const BENCHMARK_REFRESH_TTL_SECS: u64 = 6 * 60 * 60; // 6 hours
+
+async fn maybe_refresh_model_benchmarks(client: &reqwest::Client) {
+    let key = match crate::get_credential("openrouter") {
+        Ok(k) if !k.trim().is_empty() => k,
+        _ => return,
+    };
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last_secs = LAST_BENCHMARK_REFRESH_SECS.load(std::sync::atomic::Ordering::Acquire);
+    if last_secs > 0 && now_secs.saturating_sub(last_secs) < BENCHMARK_REFRESH_TTL_SECS {
+        return;
+    }
+
+    if let Ok(resp) = client
+        .get("https://openrouter.ai/api/v1/benchmarks?task_type=intelligence")
+        .header("Authorization", format!("Bearer {}", key))
+        .header("HTTP-Referer", "https://github.com/chorned/frugaLLM")
+        .header("X-Title", "FrugaLLM")
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                let parsed = crate::model_db::parse_openrouter_benchmarks_json(&json);
+                if !parsed.is_empty() {
+                    crate::model_db::MODEL_REGISTRY.update_scores(parsed);
+                    LAST_BENCHMARK_REFRESH_SECS.store(now_secs, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
 pub async fn fetch_live_routing_chain(app: &tauri::AppHandle) -> Vec<CloudModel> {
     let (enable_paid_fallback, overrides) = {
         let state = app.state::<FrugalConfigState>();
@@ -2032,6 +2136,9 @@ pub async fn fetch_live_routing_chain(app: &tauri::AppHandle) -> Vec<CloudModel>
             Ok(c) => c,
             Err(_) => return Vec::new(),
         };
+
+    // Opportunistically refresh live intelligence benchmarks so newly released models score accurately
+    maybe_refresh_model_benchmarks(&client).await;
 
     // 1. Fetch from Ollama
     if let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
@@ -2410,6 +2517,54 @@ pub async fn check_and_retry_providers(app: &tauri::AppHandle, client: &reqwest:
     }
 }
 
+pub const PROVIDER_HEALTH_DEGRADED_INTERVAL_SECS: u64 = 30;
+pub const PROVIDER_HEALTH_HEALTHY_INTERVAL_SECS: u64 = 300;
+
+pub fn compute_provider_health_interval_secs(
+    has_degraded_provider: bool,
+    has_active_cooldown: bool,
+    is_chain_empty: bool,
+) -> u64 {
+    if has_degraded_provider || has_active_cooldown || is_chain_empty {
+        PROVIDER_HEALTH_DEGRADED_INTERVAL_SECS
+    } else {
+        PROVIDER_HEALTH_HEALTHY_INTERVAL_SECS
+    }
+}
+
+async fn next_provider_poll_duration(app: &tauri::AppHandle) -> tokio::time::Duration {
+    let (has_degraded, has_cooldown) = if let Some(health_state) = app.try_state::<ProviderHealthState>() {
+        let now = std::time::Instant::now();
+        let statuses = health_state.live_statuses.read().await;
+        let degraded = statuses.values().any(|s| s != "200 OK");
+        let cooldowns = health_state.provider_cooldowns.read().await;
+        let active_cd = cooldowns.values().any(|&exp| exp > now);
+        (degraded, active_cd)
+    } else {
+        (false, false)
+    };
+
+    let has_any_cloud_key = crate::get_credential("google")
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false)
+        || crate::get_credential("openrouter")
+            .map(|k| !k.trim().is_empty())
+            .unwrap_or(false);
+
+    let is_chain_empty = if has_any_cloud_key {
+        if let Some(roster) = app.try_state::<DynamicRosterState>() {
+            roster.fallback_chain.read().await.is_empty()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let secs = compute_provider_health_interval_secs(has_degraded, has_cooldown, is_chain_empty);
+    tokio::time::Duration::from_secs(secs)
+}
+
 pub fn start_provider_health_loop(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let client = match reqwest::Client::builder()
@@ -2419,8 +2574,15 @@ pub fn start_provider_health_loop(app: tauri::AppHandle) {
                 Err(_) => return,
             };
 
+        let mut first_tick = true;
         loop {
-            tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
+            let wait = if first_tick {
+                first_tick = false;
+                tokio::time::Duration::from_secs(PROVIDER_HEALTH_DEGRADED_INTERVAL_SECS)
+            } else {
+                next_provider_poll_duration(&app).await
+            };
+            tokio::time::sleep(wait).await;
             check_and_retry_providers(&app, &client).await;
         }
     });

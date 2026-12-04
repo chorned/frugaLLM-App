@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::{sleep, Duration};
 use reqwest::Client;
 
@@ -229,6 +229,17 @@ pub fn should_trigger_power_resume(
     true
 }
 
+pub const TELEMETRY_ACTIVE_INTERVAL: Duration = Duration::from_secs(1);
+pub const TELEMETRY_IDLE_TRAY_INTERVAL: Duration = Duration::from_secs(5);
+
+pub fn compute_telemetry_tick_interval(window_visible: bool, sse_subscribers: usize) -> Duration {
+    if window_visible || sse_subscribers > 0 {
+        TELEMETRY_ACTIVE_INTERVAL
+    } else {
+        TELEMETRY_IDLE_TRAY_INTERVAL
+    }
+}
+
 pub fn start_telemetry_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut client = Client::builder()
@@ -239,167 +250,182 @@ pub fn start_telemetry_loop(app: AppHandle) {
         #[cfg(not(target_os = "macos"))]
         let mut nvml = nvml_wrapper::Nvml::init().ok();
 
-        let mut sys = sysinfo::System::new_all();
+        let mut sys = sysinfo::System::new();
         sys.refresh_cpu_usage();
 
         let mut tick_counter = 0;
         let mut last_ollama_state = OllamaState::default();
         let mut consecutive_failures: u32 = 0;
         let mut last_power_resume: Option<std::time::Instant> = None;
+        let mut was_active = true;
 
         let profile = crate::get_hardware_profile().await.unwrap_or_default();
-        let expected_interval = Duration::from_secs(1);
 
         loop {
+            let window_visible = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(true);
+            let sse_subscribers = crate::proxy::server::TAURI_EVENT_CHANNEL.receiver_count();
+            let is_active = window_visible || sse_subscribers > 0;
+            let expected_interval = compute_telemetry_tick_interval(window_visible, sse_subscribers);
 
-            // Hardware polling (every 1 second)
-            let mut hw_state = HardwareState::default();
-            
-            sys.refresh_cpu_usage();
-            hw_state.cpu_utilization = sys.global_cpu_usage() as f64;
-            hw_state.vram_total = profile.execution_ceiling;
-
-            #[cfg(not(target_os = "macos"))]
-            {
-                if let Some(ref mut nvml_inst) = nvml {
-                    if let Ok(device) = nvml_inst.device_by_index(0) {
-                        if let Ok(util) = device.utilization_rates() {
-                            hw_state.gpu_utilization = util.gpu as f64;
-                        }
-                        if let Ok(mem) = device.memory_info() {
-                            hw_state.vram_used = mem.used;
-                            hw_state.vram_total = mem.total;
-                        }
-                    }
+            if is_active {
+                if !was_active {
+                    // Force an immediate Ollama refresh when waking out of tray idle
+                    tick_counter = 0;
                 }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if !profile.is_unified && profile.dedicated_vram > 0 {
-                    hw_state.vram_total = profile.dedicated_vram;
-                }
-            }
 
-            // Ollama polling (every 2 seconds)
-            if tick_counter % 2 == 0 {
-                let mut new_ollama_state = OllamaState::default();
-                let mut probe_succeeded = false;
-                
-                if let Ok(resp) = client.get("http://127.0.0.1:11434/api/ps").send().await {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        probe_succeeded = true;
-                        consecutive_failures = 0;
-                        new_ollama_state.status = "idle".into();
-                        if let Some(models) = json.get("models").and_then(|m| m.as_array()) {
-                            // Find the first model that isn't the proxy dummy model
-                            let active_model = models.iter().find(|m| {
-                                let name = m.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                                !name.contains("frugallm-active")
-                            }).or_else(|| models.first());
+                // Hardware polling (every 1 second while visible)
+                let mut hw_state = HardwareState::default();
 
-                            if let Some(model) = active_model {
-                                new_ollama_state.status = "active".into();
-                                let raw_name = model.get("name").and_then(|n| n.as_str()).unwrap_or("Unknown");
-                                let clean_name = if raw_name.contains("frugallm-active") {
-                                    "gemma4".to_string()
-                                } else {
-                                    raw_name.trim_start_matches("library/").trim_end_matches(":latest").to_string()
-                                };
-                                new_ollama_state.model_name = clean_name;
-                                
-                                let size = model.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-                                let size_vram = model.get("size_vram").and_then(|s| s.as_u64()).unwrap_or(0);
-                                
-                                new_ollama_state.total_size = size;
-                                new_ollama_state.vram_size = size_vram;
+                sys.refresh_cpu_usage();
+                hw_state.cpu_utilization = sys.global_cpu_usage() as f64;
+                hw_state.vram_total = profile.execution_ceiling;
 
-                                if size == 0 {
-                                    new_ollama_state.location_state = "unknown".into();
-                                } else if size_vram == size {
-                                    new_ollama_state.location_state = "gpu".into();
-                                } else if size_vram > 0 && size_vram < size {
-                                    new_ollama_state.location_state = "hybrid".into();
-                                    new_ollama_state.hybrid_percent = (size_vram as f64 / size as f64) * 100.0;
-                                } else {
-                                    new_ollama_state.location_state = "cpu".into();
-                                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if let Some(ref mut nvml_inst) = nvml {
+                        if let Ok(device) = nvml_inst.device_by_index(0) {
+                            if let Ok(util) = device.utilization_rates() {
+                                hw_state.gpu_utilization = util.gpu as f64;
+                            }
+                            if let Ok(mem) = device.memory_info() {
+                                hw_state.vram_used = mem.used;
+                                hw_state.vram_total = mem.total;
                             }
                         }
                     }
                 }
-
-                if !probe_succeeded {
-                    consecutive_failures += 1;
-                    if consecutive_failures < 2 && last_ollama_state.status != "offline" {
-                        // 2-probe buffer: maintain previous state during transient CPU spikes / heavy load
-                        new_ollama_state = last_ollama_state.clone();
-                    } else {
-                        new_ollama_state.status = "offline".into();
+                #[cfg(target_os = "macos")]
+                {
+                    if !profile.is_unified && profile.dedicated_vram > 0 {
+                        hw_state.vram_total = profile.dedicated_vram;
                     }
                 }
 
-                if new_ollama_state.status != "offline" && (new_ollama_state.model_name.is_empty() || new_ollama_state.model_name == "gemma4") {
-                    if let Ok(tags_resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
-                        if let Ok(tags_json) = tags_resp.json::<serde_json::Value>().await {
-                            if let Some(installed_models) = tags_json.get("models").and_then(|m| m.as_array()) {
-                                let primary = installed_models.iter().find(|m| {
+                // Ollama polling (every 2 seconds while visible)
+                if tick_counter % 2 == 0 {
+                    let mut new_ollama_state = OllamaState::default();
+                    let mut probe_succeeded = false;
+
+                    if let Ok(resp) = client.get("http://127.0.0.1:11434/api/ps").send().await {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            probe_succeeded = true;
+                            consecutive_failures = 0;
+                            new_ollama_state.status = "idle".into();
+                            if let Some(models) = json.get("models").and_then(|m| m.as_array()) {
+                                // Find the first model that isn't the proxy dummy model
+                                let active_model = models.iter().find(|m| {
                                     let name = m.get("name").and_then(|n| n.as_str()).unwrap_or("");
                                     !name.contains("frugallm-active")
-                                }).or_else(|| installed_models.first());
+                                }).or_else(|| models.first());
 
-                                if let Some(m) = primary {
-                                    let raw_name = m.get("name").and_then(|n| n.as_str()).unwrap_or("Unknown");
+                                if let Some(model) = active_model {
+                                    new_ollama_state.status = "active".into();
+                                    let raw_name = model.get("name").and_then(|n| n.as_str()).unwrap_or("Unknown");
                                     let clean_name = if raw_name.contains("frugallm-active") {
-                                        m.get("details")
-                                            .and_then(|d| d.get("parent_model"))
-                                            .and_then(|p| p.as_str())
-                                            .filter(|p| !p.is_empty())
-                                            .map(|p| p.trim_start_matches("library/").trim_end_matches(":latest").to_string())
-                                            .unwrap_or_else(|| "gemma4".to_string())
+                                        "gemma4".to_string()
                                     } else {
                                         raw_name.trim_start_matches("library/").trim_end_matches(":latest").to_string()
                                     };
                                     new_ollama_state.model_name = clean_name;
-                                    let size = m.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-                                    if new_ollama_state.total_size == 0 {
-                                        new_ollama_state.total_size = size;
+
+                                    let size = model.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+                                    let size_vram = model.get("size_vram").and_then(|s| s.as_u64()).unwrap_or(0);
+
+                                    new_ollama_state.total_size = size;
+                                    new_ollama_state.vram_size = size_vram;
+
+                                    if size == 0 {
+                                        new_ollama_state.location_state = "unknown".into();
+                                    } else if size_vram == size {
+                                        new_ollama_state.location_state = "gpu".into();
+                                    } else if size_vram > 0 && size_vram < size {
+                                        new_ollama_state.location_state = "hybrid".into();
+                                        new_ollama_state.hybrid_percent = (size_vram as f64 / size as f64) * 100.0;
+                                    } else {
+                                        new_ollama_state.location_state = "cpu".into();
                                     }
                                 }
                             }
                         }
                     }
-                }
-                
-                last_ollama_state = new_ollama_state;
-            }
 
-            // Dynamically determine the recommended model based on detected VRAM
-            // using the same zero-spillover logic as get_model_tag_for_vram
-            let vram_gb = (profile.execution_ceiling as f64) / 1024.0 / 1024.0 / 1024.0;
-            let recommended_tag = {
-                let mut tag = "gemma4:e2b";
-                for model in crate::AVAILABLE_MODELS {
-                    let total_footprint = model.weights_gb + model.kv_cache_gb + crate::GRAPH_OVERHEAD_GB;
-                    if total_footprint <= vram_gb {
-                        tag = model.tag;
-                        break;
+                    if !probe_succeeded {
+                        consecutive_failures += 1;
+                        if consecutive_failures < 2 && last_ollama_state.status != "offline" {
+                            // 2-probe buffer: maintain previous state during transient CPU spikes / heavy load
+                            new_ollama_state = last_ollama_state.clone();
+                        } else {
+                            new_ollama_state.status = "offline".into();
+                        }
                     }
+
+                    if new_ollama_state.status != "offline" && (new_ollama_state.model_name.is_empty() || new_ollama_state.model_name == "gemma4") {
+                        if let Ok(tags_resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
+                            if let Ok(tags_json) = tags_resp.json::<serde_json::Value>().await {
+                                if let Some(installed_models) = tags_json.get("models").and_then(|m| m.as_array()) {
+                                    let primary = installed_models.iter().find(|m| {
+                                        let name = m.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                                        !name.contains("frugallm-active")
+                                    }).or_else(|| installed_models.first());
+
+                                    if let Some(m) = primary {
+                                        let raw_name = m.get("name").and_then(|n| n.as_str()).unwrap_or("Unknown");
+                                        let clean_name = if raw_name.contains("frugallm-active") {
+                                            m.get("details")
+                                                .and_then(|d| d.get("parent_model"))
+                                                .and_then(|p| p.as_str())
+                                                .filter(|p| !p.is_empty())
+                                                .map(|p| p.trim_start_matches("library/").trim_end_matches(":latest").to_string())
+                                                .unwrap_or_else(|| "gemma4".to_string())
+                                        } else {
+                                            raw_name.trim_start_matches("library/").trim_end_matches(":latest").to_string()
+                                        };
+                                        new_ollama_state.model_name = clean_name;
+                                        let size = m.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+                                        if new_ollama_state.total_size == 0 {
+                                            new_ollama_state.total_size = size;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    last_ollama_state = new_ollama_state;
                 }
-                tag
-            };
 
-            let segments = compute_memory_segments(&profile, &last_ollama_state, recommended_tag);
+                // Dynamically determine the recommended model based on detected VRAM
+                // using the same zero-spillover logic as get_model_tag_for_vram
+                let vram_gb = (profile.execution_ceiling as f64) / 1024.0 / 1024.0 / 1024.0;
+                let recommended_tag = {
+                    let mut tag = "gemma4:e2b";
+                    for model in crate::AVAILABLE_MODELS {
+                        let total_footprint = model.weights_gb + model.kv_cache_gb + crate::GRAPH_OVERHEAD_GB;
+                        if total_footprint <= vram_gb {
+                            tag = model.tag;
+                            break;
+                        }
+                    }
+                    tag
+                };
 
-            let payload = TelemetryPayload {
-                ollama: last_ollama_state.clone(),
-                hardware: hw_state,
-                hardware_profile: profile.clone(),
-                segments,
-            };
+                let segments = compute_memory_segments(&profile, &last_ollama_state, recommended_tag);
 
-            let _ = app.emit("telemetry_update", payload);
+                let payload = TelemetryPayload {
+                    ollama: last_ollama_state.clone(),
+                    hardware: hw_state,
+                    hardware_profile: profile.clone(),
+                    segments,
+                };
 
-            tick_counter += 1;
+                let _ = app.emit("telemetry_update", payload);
+                tick_counter += 1;
+            }
+            was_active = is_active;
+
             let pre_sleep = tokio::time::Instant::now();
             sleep(expected_interval).await;
             let sleep_elapsed = pre_sleep.elapsed();

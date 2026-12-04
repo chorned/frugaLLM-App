@@ -88,7 +88,7 @@ async fn detect_hardware_profile_internal() -> Result<HardwareProfile, String> {
         os_architecture = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
         is_unified = false;
 
-        let mut sys = sysinfo::System::new_all();
+        let mut sys = sysinfo::System::new();
         sys.refresh_memory();
         system_ram = sys.total_memory();
 
@@ -100,7 +100,7 @@ async fn detect_hardware_profile_internal() -> Result<HardwareProfile, String> {
         os_architecture = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
         is_unified = false;
 
-        let mut sys = sysinfo::System::new_all();
+        let mut sys = sysinfo::System::new();
         sys.refresh_memory();
         system_ram = sys.total_memory();
 
@@ -381,7 +381,10 @@ pub fn open_app_logs(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 pub fn sanitize_diagnostic_logs(raw_logs: &str) -> String {
-    let key_regex = regex::Regex::new(r"(sk-[a-zA-Z0-9_\-]{20,}|AIza[a-zA-Z0-9_\-]{16,}|Bearer\s+[a-zA-Z0-9_\.\-]+)").unwrap();
+    static KEY_REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let key_regex = KEY_REGEX.get_or_init(|| {
+        regex::Regex::new(r"(sk-[a-zA-Z0-9_\-]{20,}|AIza[a-zA-Z0-9_\-]{16,}|Bearer\s+[a-zA-Z0-9_\.\-]+)").unwrap()
+    });
     key_regex.replace_all(raw_logs, "[REDACTED_API_KEY]").to_string()
 }
 
@@ -515,11 +518,11 @@ pub async fn get_diagnostic_data(app: tauri::AppHandle) -> Result<DiagnosticPayl
     };
 
     use sysinfo::System;
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let mut sys = System::new();
+    sys.refresh_memory();
     let total_mem_gb = sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
     let avail_mem_gb = sys.available_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
-    let cpu_cores = sys.cpus().len();
+    let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
 
     let app_version = app.package_info().version.to_string();
     let os_info = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);

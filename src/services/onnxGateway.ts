@@ -1,17 +1,10 @@
-import { pipeline, env } from '@huggingface/transformers';
-
-// Configure transformers.js for client-side browser/WebAssembly environment
-if (typeof window !== 'undefined') {
-  env.allowLocalModels = false;
-  env.useBrowserCache = typeof caches !== 'undefined';
-}
-
 export const ONNX_MODEL_ID = 'Xenova/nli-deberta-v3-small';
 
 export const REPRIMAND_MESSAGE = 
   '[SYSTEM REPRIMAND: You detailed a plan and informed the user you were taking action, but failed to output the corresponding JSON tool call. Do not apologize. Output the required tool call immediately.]';
 
 let classifierPipeline: any = null;
+let transformersConfigured = false;
 
 export interface OnnxDownloadProgressInfo {
   status: string;
@@ -24,7 +17,7 @@ export interface OnnxDownloadProgressInfo {
 
 export const loadOnnxClassifier = async (
   onProgress?: (progress: OnnxDownloadProgressInfo) => void,
-  pipelineFn: any = pipeline
+  pipelineFn?: any
 ) => {
   const isTestOrDev = typeof window !== 'undefined' && (
     import.meta.env.DEV ||
@@ -43,7 +36,17 @@ export const loadOnnxClassifier = async (
 
   if (!classifierPipeline) {
     try {
-      classifierPipeline = await pipelineFn('zero-shot-classification', ONNX_MODEL_ID, {
+      let effectivePipeline = pipelineFn;
+      if (!effectivePipeline) {
+        const mod = await import('@huggingface/transformers');
+        if (!transformersConfigured && typeof window !== 'undefined' && mod.env) {
+          mod.env.allowLocalModels = false;
+          mod.env.useBrowserCache = typeof caches !== 'undefined';
+          transformersConfigured = true;
+        }
+        effectivePipeline = mod.pipeline;
+      }
+      classifierPipeline = await effectivePipeline('zero-shot-classification', ONNX_MODEL_ID, {
         progress_callback: onProgress,
       });
     } catch (e) {

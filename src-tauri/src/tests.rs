@@ -3207,3 +3207,211 @@ HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bf
         let parsed: FrugalConfig = serde_json::from_str(r#"{"port": 61721}"#).unwrap();
         assert!(!parsed.tool_enforcing_gateway);
     }
+
+    #[test]
+    fn test_parse_openrouter_benchmarks_json_and_hostile_inputs() {
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "model_permaslug": "anthropic/claude-4.5-sonnet-20261115",
+                    "intelligence_index": 94.0
+                },
+                {
+                    "model_permaslug": "anthropic/claude-4.5-sonnet-20261115",
+                    "intelligence_index": 96.0
+                },
+                {
+                    "model_permaslug": "openai/gpt-5-2026-10-01",
+                    "intelligence_index": 93.5
+                },
+                {
+                    "model_permaslug": "hostile/below-floor",
+                    "intelligence_index": 12.0
+                },
+                {
+                    "model_permaslug": "hostile/out-of-range",
+                    "intelligence_index": 99999.0
+                },
+                {
+                    "model_permaslug": "hostile/negative",
+                    "intelligence_index": -42.0
+                },
+                {
+                    "model_permaslug": "hostile/null-score",
+                    "intelligence_index": null
+                },
+                {
+                    "model_permaslug": "⚡🔥unicode-slug-20261201",
+                    "intelligence_index": 61.0
+                }
+            ]
+        });
+
+        let parsed = crate::model_db::parse_openrouter_benchmarks_json(&payload);
+        assert_eq!(parsed.get("anthropic/claude-4.5-sonnet-20261115").unwrap().score, 95.0);
+        assert_eq!(parsed.get("anthropic/claude-4.5-sonnet").unwrap().score, 95.0);
+        assert_eq!(parsed.get("claude-4.5-sonnet").unwrap().score, 95.0);
+        assert_eq!(parsed.get("openai/gpt-5").unwrap().score, 93.5);
+        assert_eq!(parsed.get("gpt-5").unwrap().score, 93.5);
+        assert!(parsed.contains_key("⚡🔥unicode-slug"));
+
+        assert!(!parsed.contains_key("hostile/below-floor"));
+        assert!(!parsed.contains_key("hostile/out-of-range"));
+        assert!(!parsed.contains_key("hostile/negative"));
+        assert!(!parsed.contains_key("hostile/null-score"));
+
+        // Hostile empty / malformed root JSON must not panic
+        assert!(crate::model_db::parse_openrouter_benchmarks_json(&serde_json::json!(null)).is_empty());
+        assert!(crate::model_db::parse_openrouter_benchmarks_json(&serde_json::json!({"data": "not-an-array"})).is_empty());
+    }
+
+    #[test]
+    fn test_expanded_evergreen_family_heuristics() {
+        let registry = &*crate::model_db::MODEL_REGISTRY;
+
+        let opus = registry.get_score("anthropic/claude-4.9-opus");
+        let sonnet = registry.get_score("anthropic/claude-4.9-sonnet");
+        let haiku = registry.get_score("anthropic/claude-4.9-haiku");
+        assert!(opus > sonnet && sonnet > haiku && haiku > 0.0);
+
+        let o4 = registry.get_score("openai/o4-preview");
+        let gpt5_mini = registry.get_score("openai/gpt-5.9-mini");
+        assert!(o4 > gpt5_mini && gpt5_mini > 0.0);
+
+        let r2 = registry.get_score("deepseek/deepseek-r2-0928");
+        let v4 = registry.get_score("deepseek/deepseek-v4");
+        assert!(r2 > v4 && v4 > 0.0);
+
+        assert!(registry.get_score("meta-llama/llama-4-maverick-17b-128e") > 75.0);
+        assert!(registry.get_score("qwen/qwen-3-coder-32b-instruct") > 70.0);
+        assert!(registry.get_score("mistralai/mistral-large-2701") > 70.0);
+        assert_eq!(registry.get_score("unrecognized/mystery-0b"), 0.0);
+    }
+
+    #[test]
+    fn test_adaptive_intervals_telemetry_and_provider_health() {
+        assert_eq!(
+            crate::telemetry::compute_telemetry_tick_interval(true, 0),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            crate::telemetry::compute_telemetry_tick_interval(false, 2),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            crate::telemetry::compute_telemetry_tick_interval(false, 0),
+            std::time::Duration::from_secs(5)
+        );
+
+        assert_eq!(compute_provider_health_interval_secs(false, false, false), 300);
+        assert_eq!(compute_provider_health_interval_secs(true, false, false), 30);
+        assert_eq!(compute_provider_health_interval_secs(false, true, false), 30);
+        assert_eq!(compute_provider_health_interval_secs(false, false, true), 30);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_standalone_non_destructive_sync_and_live_probes() {
+        // 1. Non-destructive Hermes YAML update preserves custom sections & comments
+        let existing_yaml = "# Custom Hermes settings\ntools:\n  shell: true\nmodel:\n  default: \"old\"\n  provider: \"openai\"\n  base_url: \"http://127.0.0.1:11434/v1\"\n  api_key: \"oldkey\"\ngateway:\n  slack: true\n";
+        let updated_yaml = crate::mcp::upsert_hermes_model_yaml(existing_yaml, 61721, "secret-token");
+        assert!(updated_yaml.contains("# Custom Hermes settings"));
+        assert!(updated_yaml.contains("tools:\n  shell: true"));
+        assert!(updated_yaml.contains("gateway:\n  slack: true"));
+        assert!(updated_yaml.contains("base_url: \"http://127.0.0.1:61721/v1\""));
+        assert!(updated_yaml.contains("api_key: \"secret-token\""));
+        assert!(!updated_yaml.contains("11434"));
+
+        // 2. Non-destructive OpenCode JSON merge preserves user keys and handles malformed input
+        let existing_oc = r#"{"theme":"gruvbox","provider":{"anthropic":{"name":"Anthropic"}}}"#;
+        let merged_oc = crate::mcp::merge_opencode_config_json(existing_oc, 61721, "oc-key");
+        let oc_val: serde_json::Value = serde_json::from_str(&merged_oc).unwrap();
+        assert_eq!(oc_val["theme"], "gruvbox");
+        assert_eq!(oc_val["provider"]["anthropic"]["name"], "Anthropic");
+        assert_eq!(oc_val["provider"]["litellm"]["options"]["baseURL"], "http://127.0.0.1:61721/v1");
+        assert_eq!(oc_val["model"], "litellm/frugallm");
+
+        let recovered_oc = crate::mcp::merge_opencode_config_json("{malformed_json", 61722, "k");
+        let rec_val: serde_json::Value = serde_json::from_str(&recovered_oc).unwrap();
+        assert_eq!(rec_val["provider"]["litellm"]["options"]["baseURL"], "http://127.0.0.1:61722/v1");
+
+        // 3. Live TCP probe in frugallm_get_services & IPC bridge in frugallm_get_models
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_port = listener.local_addr().unwrap().port();
+
+        let app_router = axum::Router::new().route(
+            "/__tauri_ipc__",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!([
+                    {
+                        "model": "gemini-3.8-flash",
+                        "provider": "google",
+                        "iq": 78.0,
+                        "context_length": 1048576
+                    }
+                ]))
+            }),
+        );
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app_router).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("frugal_config.json");
+        let mut cfg = FrugalConfig::default();
+        cfg.port = bound_port;
+        cfg.api_password = Some("super-secret-pass".to_string());
+        std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let ctx = crate::mcp::McpContext::new_standalone(Some(cfg_path.clone()));
+
+        // Verify frugallm_get_config masks api_password
+        let cfg_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "frugallm_get_config", "arguments": {} }
+        });
+        let cfg_resp = crate::mcp::handle_mcp_message(&cfg_req.to_string(), &ctx).await.unwrap();
+        assert!(!cfg_resp.contains("super-secret-pass"));
+        assert!(cfg_resp.contains("********"));
+
+        // Verify frugallm_get_services detects running listener
+        let svc_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "frugallm_get_services", "arguments": {} }
+        });
+        let svc_resp = crate::mcp::handle_mcp_message(&svc_req.to_string(), &ctx).await.unwrap();
+        let svc_json: serde_json::Value = serde_json::from_str(&svc_resp).unwrap();
+        let svc_inner: serde_json::Value = serde_json::from_str(svc_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(svc_inner["proxy"]["status"], "running");
+
+        // Verify frugallm_get_models fetches live routing chain over /__tauri_ipc__
+        let models_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "frugallm_get_models", "arguments": {} }
+        });
+        let models_resp = crate::mcp::handle_mcp_message(&models_req.to_string(), &ctx).await.unwrap();
+        let models_json: serde_json::Value = serde_json::from_str(&models_resp).unwrap();
+        let models_inner: serde_json::Value = serde_json::from_str(models_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(models_inner["routing_chain"][0]["model"], "gemini-3.8-flash");
+
+        // Abort mock server and verify frugallm_get_services accurately reports "stopped"
+        server_handle.abort();
+        let _ = server_handle.await;
+
+        // Point to an unused port (allocate and drop immediately)
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        cfg.port = closed_port;
+        std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+        let svc_stopped_resp = crate::mcp::handle_mcp_message(&svc_req.to_string(), &ctx).await.unwrap();
+        let svc_stopped_json: serde_json::Value = serde_json::from_str(&svc_stopped_resp).unwrap();
+        let svc_stopped_inner: serde_json::Value = serde_json::from_str(svc_stopped_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(svc_stopped_inner["proxy"]["status"], "stopped");
+    }

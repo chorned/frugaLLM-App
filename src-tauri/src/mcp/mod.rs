@@ -143,14 +143,117 @@ impl McpContext {
     }
 }
 
-fn sync_agent_configs_standalone(home: &std::path::Path, port: u16, api_key: &str) {
+pub fn upsert_hermes_model_yaml(existing_yaml: &str, port: u16, api_key: &str) -> String {
+    let model_block = format!(
+        "model:\n  default: \"frugallm\"\n  provider: \"custom\"\n  base_url: \"http://127.0.0.1:{}/v1\"\n  api_key: \"{}\"\n",
+        port, api_key
+    );
+
+    if existing_yaml.trim().is_empty() {
+        return model_block;
+    }
+
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut in_model_section = false;
+    let mut replaced = false;
+
+    for line in existing_yaml.lines() {
+        let trimmed = line.trim();
+        let is_top_level_key = !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && trimmed.contains(':');
+
+        if is_top_level_key {
+            if trimmed == "model:" || trimmed.starts_with("model:") {
+                if !replaced {
+                    for mb_line in model_block.lines() {
+                        out_lines.push(mb_line);
+                    }
+                    replaced = true;
+                }
+                in_model_section = true;
+                continue;
+            } else {
+                in_model_section = false;
+            }
+        }
+
+        if !in_model_section {
+            out_lines.push(line);
+        }
+    }
+
+    if !replaced {
+        let mut combined = model_block;
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(existing_yaml.trim_start_matches('\n'));
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        return combined;
+    }
+
+    let mut joined = out_lines.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+pub fn merge_opencode_config_json(existing_json: &str, port: u16, api_key: &str) -> String {
+    let mut root: Value = serde_json::from_str::<Value>(existing_json)
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+
+    let litellm_entry = json!({
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "LiteLLM",
+        "options": {
+            "baseURL": format!("http://127.0.0.1:{}/v1", port),
+            "apiKey": api_key
+        },
+        "models": {
+            "frugallm": { "name": "FrugaLLM" }
+        }
+    });
+
+    if let Some(root_obj) = root.as_object_mut() {
+        let provider_val = root_obj
+            .entry("provider".to_string())
+            .or_insert_with(|| json!({}));
+        if !provider_val.is_object() {
+            *provider_val = json!({});
+        }
+        if let Some(prov_obj) = provider_val.as_object_mut() {
+            prov_obj.insert("litellm".to_string(), litellm_entry);
+        }
+        root_obj.insert("model".to_string(), json!("litellm/frugallm"));
+    }
+
+    serde_json::to_string_pretty(&root).unwrap_or_default()
+}
+
+pub fn sync_agent_configs_standalone(home: &std::path::Path, port: u16, api_key: &str) {
     let hermes_dir = home.join(".hermes");
     if hermes_dir.exists() {
-        let config_content = format!(
-            "model:\n  default: \"frugallm\"\n  provider: \"custom\"\n  base_url: \"http://127.0.0.1:{}/v1\"\n  api_key: \"{}\"\n",
-            port, api_key
-        );
-        let _ = std::fs::write(hermes_dir.join("config.yaml"), config_content);
+        let config_path = hermes_dir.join("config.yaml");
+        let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let updated = upsert_hermes_model_yaml(&existing, port, api_key);
+        let _ = std::fs::write(config_path, updated);
+    }
+
+    let opencode_dir = home.join(".config").join("opencode");
+    let opencode_file = opencode_dir.join("opencode.json");
+    if opencode_file.exists() || crate::commands::agents::is_opencode_installed(home) {
+        let _ = std::fs::create_dir_all(&opencode_dir);
+        let existing = std::fs::read_to_string(&opencode_file).unwrap_or_default();
+        let updated = merge_opencode_config_json(&existing, port, api_key);
+        let _ = std::fs::write(&opencode_file, updated);
     }
 }
 
@@ -455,9 +558,34 @@ async fn call_tool(name: &str, args: &Value, ctx: &McpContext) -> Value {
             }
             let ollama_installed = crate::commands::agents::is_ollama_installed().await;
 
+            let proxy_status = if let Some(ref app) = ctx.app {
+                if let Some(state) = app.try_state::<crate::state::FrugalConfigState>() {
+                    let guard = state.server_status.read().await;
+                    match &*guard {
+                        crate::state::ServerStatus::Running { .. } => "running",
+                        crate::state::ServerStatus::Starting => "starting",
+                        crate::state::ServerStatus::PortConflict { .. } => "port_conflict",
+                        crate::state::ServerStatus::Error { .. } => "error",
+                    }
+                } else {
+                    "stopped"
+                }
+            } else {
+                let addr = ("127.0.0.1", cfg.port);
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => "running",
+                    _ => "stopped",
+                }
+            };
+
             let services_info = json!({
                 "proxy": {
-                    "status": "running",
+                    "status": proxy_status,
                     "port": cfg.port,
                     "bind_all_interfaces": cfg.bind_all_interfaces,
                     "endpoint": format!("http://{}:{}/v1", if cfg.bind_all_interfaces { "0.0.0.0" } else { "127.0.0.1" }, cfg.port)
@@ -521,6 +649,11 @@ async fn call_tool(name: &str, args: &Value, ctx: &McpContext) -> Value {
                         ) {
                             let _ = crate::commands::agents::start_hermes_service(app.clone(), pm, cfg_state, "hermes".to_string()).await;
                         }
+                    } else {
+                        let cfg = ctx.read_config().await;
+                        let ipc_url = format!("http://127.0.0.1:{}/__tauri_ipc__", cfg.port);
+                        let _ = ctx.http_client.post(&ipc_url).json(&json!({ "cmd": "stop_hermes_service", "args": { "service": "hermes" } })).send().await;
+                        let _ = ctx.http_client.post(&ipc_url).json(&json!({ "cmd": "start_hermes_service", "args": { "service": "hermes" } })).send().await;
                     }
                     json!({
                         "content": [{ "type": "text", "text": "Service 'hermes' restart signaled." }],
@@ -540,13 +673,29 @@ async fn call_tool(name: &str, args: &Value, ctx: &McpContext) -> Value {
             }
         }
         "frugallm_get_models" => {
+            let cfg = ctx.read_config().await;
             let mut chain: Vec<crate::state::CloudModel> = Vec::new();
             if let Some(ref app) = ctx.app {
                 if let Some(roster) = app.try_state::<crate::state::DynamicRosterState>() {
                     chain = roster.fallback_chain.read().await.clone();
                 }
+            } else {
+                let ipc_url = format!("http://127.0.0.1:{}/__tauri_ipc__", cfg.port);
+                if let Ok(res) = ctx
+                    .http_client
+                    .post(&ipc_url)
+                    .timeout(std::time::Duration::from_secs(2))
+                    .json(&json!({ "cmd": "get_routing_chain" }))
+                    .send()
+                    .await
+                {
+                    if res.status().is_success() {
+                        if let Ok(live_chain) = res.json::<Vec<crate::state::CloudModel>>().await {
+                            chain = live_chain;
+                        }
+                    }
+                }
             }
-            let cfg = ctx.read_config().await;
             let models_info = json!({
                 "routing_chain": chain,
                 "manual_model_overrides": cfg.manual_model_overrides,
