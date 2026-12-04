@@ -404,7 +404,7 @@ pub async fn handle_mcp_message(msg: &str, ctx: &McpContext) -> Option<String> {
                     },
                     "serverInfo": {
                         "name": "frugallm-mcp",
-                        "version": "0.1.2"
+                        "version": env!("CARGO_PKG_VERSION")
                     }
                 })),
                 error: None,

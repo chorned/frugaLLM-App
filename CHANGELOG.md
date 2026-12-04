@@ -5,6 +5,24 @@ All notable changes to the **FrugaLLM** project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-04
+
+### Added
+- **Standalone MCP Server (`frugallm --mcp`)**: Implemented a JSON-RPC 2.0 stdio Model Context Protocol server (`src-tauri/src/mcp/mod.rs`) exposing config inspection/updates, service health probes & restarts, live routing chain IPC retrieval, provider connection probes, and hardware telemetry tools.
+- **Evergreen Runtime Benchmark Refresh & Family Heuristics**: Added 6-hour opportunistic OpenRouter intelligence benchmark updates (preserving curated seed floors) and broadened heuristic scoring for `claude-*`, `gpt-*`/`o*`, `deepseek/*`, `llama-*`, `qwen/*`, `mistralai/*`, and `gemma-*` models.
+
+### Fixed
+- **Tool Enforcing Gateway Parity (CHO-963)**: Aligned `tool_enforcing_gateway` proxy request and startup checks in `src-tauri/src/proxy/server.rs` with the UI (`&&` instead of `||`, keeping `false` as default).
+- **Paid Fallback Tier Sorting (CHO-965)**: Enforced `PAID_FALLBACK_PRIORITY_OFFSET` (`-1000.0`) in both dynamic and static paid fallback builders so free cloud and local Ollama models always rank strictly ahead of paid fallback candidates while preserving IQ display and manual pins.
+- **MCP Standalone Isolation & Safety**: Isolated explicit `config_path` test overrides from live `/__tauri_ipc__` daemons and home-directory config syncs, made Hermes YAML / OpenCode JSON syncing non-destructive, and masked `api_password` in `frugallm_get_config`.
+
+### Changed
+- **Proxy Hot Path & Tray Idle Efficiency**: Shared a pooled `OnceLock<reqwest::Client>`, made local Ollama probing lazy on cloud routes, switched to CPU/RAM-scoped `sysinfo::System::new()`, added 5s tray-hidden telemetry backoff and 30s/300s adaptive provider polling, and eliminated redundant React `nodes`/visibility renders in `src/hooks/useAppEvents.ts`.
+- **Bundle & Binary Footprint**: Dynamically lazy-loaded `@huggingface/transformers` in `src/services/onnxGateway.ts` and added Cargo `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), cutting macOS `.app` bundle size roughly in half.
+- **Automated Full-Release Workflow**: Added an automated `publish` job to `.github/workflows/release.yml` to publish full GitHub releases with `production_artifacts/release_notes.md` after all platform matrix builds and smoke tests pass.
+
+---
+
 ## [0.1.2] - 2026-10-03
 
 ### Added

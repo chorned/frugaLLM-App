@@ -1,27 +1,25 @@
-# FrugaLLM v0.1.2 Release Notes
+# FrugaLLM v0.1.3 Release Notes
 
 ### 🚀 Features
-- **Dynamic Routing & Stream Failover Hardening**: Enhanced OpenAI-compatible proxy streaming resilience on port `61721` with structured thought signature handling and model-level quota classification.
-- **Bare-Metal UAT Suite & Test Pyramid Expansion**: Validated 100% green test suite across 122 Rust unit/integration tests, 370 frontend unit tests, and 29 automated bare-metal Playwright UAT phases.
+- **Standalone MCP Server (`frugallm --mcp`)**: Added a JSON-RPC 2.0 stdio Model Context Protocol server exposing tools to inspect/update FrugaLLM configuration, probe live service health and restart daemons, retrieve the live routing chain over IPC, test upstream provider credentials, and read hardware telemetry.
+- **Opportunistic Runtime Intelligence Refresh & Evergreen Heuristics**: Added 6-hour opportunistic OpenRouter benchmark refreshing (while preserving curated seed score floors) and expanded family-tier heuristics (`claude-*`, `gpt-*`/`o*`, `deepseek/*`, `llama-*`, `qwen/*`, `mistralai/*`, `gemma-*`) so future model releases route sensibly without requiring app updates.
 
 ### 🐛 Fixes
-- **Windows Agent Installation & Pack File Teardown**: Fixed terminal runner deadlocks during companion installer scripts by detecting functional existing binaries, auto-purging corrupt non-git install directories, and utilizing PowerShell `-LiteralPath` deletion with quote escaping for read-only Git pack files on Windows (#82).
-- **Global Routing Candidate Discovery & Proxy Inference**: Eliminated premature model deprovisioning in setup phases to ensure Ollama candidates (`gemma4:e2b`) are preserved for downstream routing and inference (#82).
-- **Proxy Server Mock IPC Routing Parity**: Added missing IPC dispatch routes in `src-tauri/src/proxy/server.rs` for `resize_pty`, `set_global_cli_commands`, `get_global_cli_commands_status`, `start_hermes_service`, and `stop_hermes_service` (#82).
-- **Gemini 3 Thought Signature & Tool Token Sanitization**: Resolved HTTP 400 errors from unhandled thought signatures during Gemini 3 streaming and sanitized raw internal tool tokens from client responses (#74).
-- **Windows Ollama Installer Resilience**: Hardened headless installer execution, process exit timeouts, and elevated directory cleanup routines (#75).
+- **Tool Enforcing Gateway Parity (`CHO-963`)**: Aligned `tool_enforcing_gateway` proxy request and startup checks with the UI (`&&` instead of `||`, keeping `false` as the default).
+- **Strict Paid Fallback Tier Sorting (`CHO-965`)**: Enforced `PAID_FALLBACK_PRIORITY_OFFSET` (`-1000.0`) across dynamic and static paid fallback candidates so free cloud and local Ollama models always rank strictly ahead of paid models while preserving true IQ display and explicit manual pinning.
+- **Hermetic MCP Config Isolation**: Isolated explicit `config_path` overrides in `McpContext::write_config` from live `/__tauri_ipc__` daemons and home-directory agent configuration syncs, and masked `api_password` in `frugallm_get_config`.
 
 ### 🔧 Under the Hood
-- **Tauri Ecosystem & Crate Upgrades**: Bumped `@tauri-apps/api` (~2.12.0), `@tauri-apps/cli` (~2.12.0), and official Tauri plugins (`autostart`, `clipboard-manager`, `http`, `opener`, `shell`, `store`), with synchronized Cargo crate updates (#78, #79).
-- **Frontend Dependency Modernization**: Updated `framer-motion` to 13.4.6, `lucide-react` to 1.49.0, `undici` to 6.29.0, and `@vitest/coverage-v8` to 5.0.2 (#76, #77, #79).
-- **CI Actions & Security Upgrades**: Updated `dtolnay/rust-toolchain`, `actions/checkout`, and `github/codeql-action` to latest releases (#80, #81).
-- **Inventory Synchronization**: Refreshed third-party software license inventory and dependency parity across Cargo and npm lockfiles.
+- **Proxy Hot-Path Latency**: Reused a shared `OnceLock<reqwest::Client>` with HTTP/2 connection pooling and deferred local Ollama `/api/tags` + `/api/ps` probes until an Ollama candidate or cold-start fallback is evaluated.
+- **24/7 Tray Idle Efficiency**: Replaced full-OS `sysinfo::System::new_all()` enumerations with scoped CPU/RAM tracking, added 5s tray-hidden telemetry backoff, added adaptive 30s/300s provider health polling, and eliminated redundant React `nodes` array clones and hidden-window telemetry re-renders in `useAppEvents`.
+- **Bundle & Binary Footprint**: Split `@huggingface/transformers` (~574 kB JS + 26.8 MB WASM) into a lazy dynamic import and added `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), trimming macOS bundle size roughly in half (`~24 MiB`).
+- **Automated Full-Release Publishing**: Added a downstream `publish` job in `.github/workflows/release.yml` so releases automatically publish with synchronized release notes once all macOS, Linux, and Windows builds and smoke tests pass.
 
 ### 📦 Downloads & Installation
 
 | Platform | Variant / Architecture | Direct Download |
 | :--- | :--- | :--- |
-| **macOS** | Universal (Apple Silicon & Intel) | [frugallm-app_0.1.2_universal.dmg](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.2/frugallm-app_0.1.2_universal.dmg) |
-| **Windows** | Standard Installer (`.exe`) | [frugallm-app_0.1.2_x64-setup.exe](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.2/frugallm-app_0.1.2_x64-setup.exe) |
-| **Ubuntu** | Debian Installer (`.deb`) | [frugallm-app_0.1.2_amd64.deb](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.2/frugallm-app_0.1.2_amd64.deb) |
-| **SteamOS** | Universal Portable (`.AppImage`) | [frugallm-app_0.1.2_amd64.AppImage](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.2/frugallm-app_0.1.2_amd64.AppImage) |
+| **macOS** | Universal (Apple Silicon & Intel) | [frugallm-app_0.1.3_universal.dmg](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.3/frugallm-app_0.1.3_universal.dmg) |
+| **Windows** | Standard Installer (`.exe`) | [frugallm-app_0.1.3_x64-setup.exe](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.3/frugallm-app_0.1.3_x64-setup.exe) |
+| **Ubuntu** | Debian Installer (`.deb`) | [frugallm-app_0.1.3_amd64.deb](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.3/frugallm-app_0.1.3_amd64.deb) |
+| **SteamOS** | Universal Portable (`.AppImage`) | [frugallm-app_0.1.3_amd64.AppImage](https://github.com/chorned/frugaLLM-App/releases/download/v0.1.3/frugallm-app_0.1.3_amd64.AppImage) |
